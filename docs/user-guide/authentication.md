@@ -471,4 +471,29 @@ any point leaves the original untouched, so it is always safe to re-run.
   inspection, syncing tools that read `~/.config`), not against something else
   running as you.
 
+## Moving profiles between machines (`auth export` / `auth import`)
+
+To reuse an authenticated SlackCLI setup on another machine (such as a headless
+Linux VM or container) without signing in again, export your stored profiles as
+a portable JSON bundle and import them on the target host:
+
+```bash
+# Pipe directly over SSH so credentials never touch disk
+slackcli auth export | ssh target-vm 'slackcli auth import --file -'
+
+# Or export one profile to a private 0600 file, copy it, import, and delete it
+slackcli auth export --workspace T0123456789 --output slack-auth.json
+slackcli auth import --file slack-auth.json
+rm -f slack-auth.json
+```
+
+- `auth export` resolves credentials from either the file backend or macOS
+  Keychain, strips host-local backend markers, preserves browser `user_agent`
+  and `dbd_cookie` metadata, and always prints a credential warning to stderr.
+- `auth import` accepts either a `slackcli auth export` bundle or a raw
+  `workspaces.json` file (from a file path or `-` for stdin), saves credentials
+  with `0600` permissions (or `--secret-backend keychain` on macOS), and
+  verifies every imported profile via `auth.test` unless `--no-verify` is
+  passed. It never prints token or cookie values.
+
 Next: [workspaces and profiles](workspaces.md).

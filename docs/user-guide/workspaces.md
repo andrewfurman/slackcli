@@ -45,7 +45,7 @@ A command picks its workspace from the first of these that is set:
   `Workspace not found: acme (from SLACKCLI_WORKSPACE)` — and never falls back to
   the stored default. A value that matches several profiles gets the same
   "matches multiple profiles" error as the flag.
-- `auth list`, `auth set-default`, `auth remove`, and the login commands ignore
+- `auth list`, `auth set-default`, `auth remove`, `auth export`, `auth import`, and the login commands ignore
   the variable: `auth list` still marks the stored default, and `auth
   set-default` still changes it.
 
