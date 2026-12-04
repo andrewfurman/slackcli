@@ -29,6 +29,13 @@ import { describeCommand, type CommandHelp } from '../lib/help.ts';
 import type { IdentityResult, SecretBackend } from '../types/index.ts';
 import { failCommand } from '../lib/command-errors.ts';
 import { browserSessionRejectedHint, isBrowserSessionRejection } from '../lib/slack-client.ts';
+import {
+  exportStoredAuth,
+  importStoredAuth,
+  readBundleInput,
+  writeExportFile,
+} from '../lib/session-transfer.ts';
+import { InvalidInputError } from '../lib/cli-errors.ts';
 
 // --help content, kept apart from the command chains below (#324).
 const HELP = {
@@ -215,6 +222,44 @@ const HELP = {
       'Profiles already on the target are skipped. If an old copy could not be removed, re-run to retry.',
     ],
   },
+  export: {
+    summary: 'Export stored profiles to move between hosts',
+    description:
+      'Export stored workspace profiles (tokens, cookies, and browser User-Agent metadata) as a portable JSON bundle ' +
+      'so you can transfer credentials to another machine or VM without re-authenticating.',
+    examples: [
+      'slackcli auth export',
+      'slackcli auth export --output slack-auth.json',
+      'slackcli auth export --workspace T0123456789 --output acme-auth.json --json',
+    ],
+    json:
+      '{ output, count, profiles: [profile] } when used with --output; without --output, stdout is always the ' +
+      'portable bundle JSON ({ format, version, exported_at, default_profile?, profiles }).',
+    notes: [
+      'The exported bundle contains live Slack credentials; a warning is always written to stderr.',
+      'Pipe directly over SSH when possible so secrets never touch disk (e.g. slackcli auth export | ssh other-vm "slackcli auth import --file -"), or use --output (mode 0600) and delete the file after import.',
+      'Resolves secrets from either file or macOS Keychain storage and strips host-local backend metadata.',
+    ],
+  },
+  import: {
+    summary: 'Import profiles from an auth export bundle',
+    description:
+      'Import workspace profiles from a JSON bundle created by "slackcli auth export" (or a workspaces.json file), ' +
+      'store credentials with private permissions, and verify each profile with auth.test unless --no-verify is set.',
+    examples: [
+      'slackcli auth import --file slack-auth.json',
+      'slackcli auth import --file slack-auth.json --workspace T0123456789 --json',
+      'slackcli auth import --file - --no-verify < slack-auth.json',
+    ],
+    json:
+      '{ imported, profiles: [{ profile, workspace_id, workspace_name, auth_type, verified, check? }] }. ' +
+      'Never prints token or cookie values.',
+    notes: [
+      'Pass --file - to read the bundle from stdin.',
+      'Verifies every imported profile via auth.test by default and exits 1 if any check fails; pass --no-verify to skip.',
+      'Preserves browser User-Agent metadata so Slack does not reject transferred browser sessions.',
+    ],
+  },
 } satisfies Record<string, CommandHelp>;
 
 // Validates the `--secret-backend` flag shared by every login path. Exits the
@@ -224,19 +269,29 @@ const HELP = {
 // `platform` is injectable (same convention as browser-launcher.ts's
 // findBrowser) so the off-macOS branch is testable on every CI runner, not
 // just a real Mac.
-export function resolveSecretBackend(
+export function parseSecretBackend(
   value: string,
   platform: string = process.platform,
 ): SecretBackend {
   if (value !== 'file' && value !== 'keychain') {
-    error(`--secret-backend must be "file" or "keychain" (got "${value}")`);
-    process.exit(1);
+    throw new InvalidInputError(`--secret-backend must be "file" or "keychain" (got "${value}")`);
   }
   if (value === 'keychain' && platform !== 'darwin') {
-    error('--secret-backend keychain is only available on macOS.');
-    process.exit(1);
+    throw new InvalidInputError('--secret-backend keychain is only available on macOS.');
   }
   return value;
+}
+
+export function resolveSecretBackend(
+  value: string,
+  platform: string = process.platform,
+): SecretBackend {
+  try {
+    return parseSecretBackend(value, platform);
+  } catch (err) {
+    error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
 }
 
 // Prints the message, usage and tips for a `parse-curl` input that could not
@@ -773,6 +828,142 @@ export function createAuthCommand(): Command {
         spinner.fail('Migration failed');
         error(err.message);
         process.exit(1);
+      }
+    });
+
+  // Export stored profiles as a portable JSON bundle
+  describeCommand(auth.command('export'), HELP.export)
+    .option('--workspace <id|name>', 'Export only this profile, workspace ID, or workspace name')
+    .option('--output <path>', 'Write the bundle to a private 0600 file instead of stdout')
+    .option('--json', 'Output metadata summary as JSON when used with --output', false)
+    .action(async (options) => {
+      try {
+        if (options.output !== undefined && options.output.trim().length === 0) {
+          throw new InvalidInputError('--output path must not be empty.');
+        }
+        const bundle = await exportStoredAuth(options.workspace);
+        if (options.output !== undefined) {
+          const outputPath = options.output.trim();
+          await writeExportFile(outputPath, bundle);
+          warning(
+            'Exported bundle contains live Slack credentials. Store privately and delete after import.',
+          );
+          const profileNames = bundle.profiles.map((p) => p.profile);
+          if (options.json) {
+            writeJson({
+              output: outputPath,
+              count: profileNames.length,
+              profiles: profileNames,
+            });
+          } else {
+            success(
+              `Exported ${profileNames.length} profile${profileNames.length === 1 ? '' : 's'} to ${outputPath} (mode 0600)`,
+            );
+          }
+          return;
+        }
+        warning(
+          'Exported bundle contains live Slack credentials. Store privately and delete after import.',
+        );
+        writeJson(bundle);
+      } catch (err: unknown) {
+        failCommand(err, { json: Boolean(options.json) });
+      }
+    });
+
+  // Import profiles from a portable JSON bundle (or workspaces.json)
+  describeCommand(auth.command('import'), HELP.import)
+    .requiredOption('--file <path>', 'Bundle file from "auth export" (or "-" to read from stdin)')
+    .option('--workspace <id|name>', 'Import only this profile, workspace ID, or workspace name from the bundle')
+    .option('--secret-backend <backend>', 'Where to store credentials for new profiles: file (default) or keychain (macOS only)', 'file')
+    .option('--no-verify', 'Save imported profile(s) without calling Slack auth.test to verify')
+    .option('--json', 'Output results as JSON', false)
+    .action(async (options) => {
+      let spinner: Ora | undefined;
+      try {
+        const secretBackend = parseSecretBackend(options.secretBackend);
+        const rawText = await readBundleInput(options.file);
+        spinner = options.json ? undefined : ora('Importing credentials...').start();
+
+        const imported = await importStoredAuth(rawText, {
+          workspaceFilter: options.workspace,
+          secretBackend,
+        });
+
+        const verify = options.verify !== false;
+        const results: Array<{
+          profile: string;
+          workspace_id: string;
+          workspace_name: string;
+          auth_type: string;
+          verified: boolean;
+          check?: IdentityResult;
+        }> = [];
+
+        let allOk = true;
+        for (const item of imported) {
+          if (!verify) {
+            results.push({ ...item, verified: false });
+            continue;
+          }
+          let check: IdentityResult;
+          try {
+            check = await checkIdentity(item.profile);
+          } catch (err: unknown) {
+            const detail = err instanceof Error ? err.message : String(err);
+            check = {
+              status: 'unreachable',
+              profile: item.profile,
+              workspace_id: item.workspace_id,
+              workspace_name: item.workspace_name,
+              auth_type: item.auth_type,
+              source: 'flag',
+              error: { message: detail },
+            };
+          }
+          const ok = check.status === 'ok';
+          if (!ok) allOk = false;
+          results.push({ ...item, verified: ok, check });
+        }
+
+        if (options.json) {
+          writeJson({ imported: results.length, profiles: results });
+          if (verify && !allOk) process.exitCode = 1;
+          return;
+        }
+
+        if (!verify) {
+          spinner?.succeed(
+            `Imported ${results.length} profile${results.length === 1 ? '' : 's'} (verification skipped).`,
+          );
+        } else if (allOk) {
+          spinner?.succeed(
+            `Imported and verified ${results.length} profile${results.length === 1 ? '' : 's'}.`,
+          );
+        } else {
+          spinner?.warn('Imported profiles, but one or more failed verification.');
+        }
+
+        for (const r of results) {
+          if (!verify) {
+            success(`${r.profile} (${r.workspace_name}, ${r.auth_type}) — saved (not verified)`);
+          } else if (r.verified) {
+            const who = r.check?.status === 'ok' ? ` as ${r.check.user}` : '';
+            success(`${r.profile} (${r.workspace_name}, ${r.auth_type}) — verified${who}`);
+          } else {
+            const reason =
+              r.check?.status === 'auth_failed'
+                ? `${r.check.error.meaning} (${r.check.error.code})`
+                : r.check?.status === 'unreachable'
+                  ? r.check.error.message
+                  : 'verification failed';
+            error(`${r.profile} (${r.workspace_name}, ${r.auth_type}) — ${reason}`);
+          }
+        }
+
+        if (verify && !allOk) process.exitCode = 1;
+      } catch (err: unknown) {
+        failCommand(err, { json: Boolean(options.json), spinner });
       }
     });
 

@@ -1,5 +1,7 @@
 import { describe, expect, it, mock, afterEach, beforeEach, spyOn } from 'bun:test';
-import { createAuthCommand, resolveSecretBackend } from './auth.ts';
+import { createAuthCommand, parseSecretBackend, resolveSecretBackend } from './auth.ts';
+import * as sessionTransfer from '../lib/session-transfer.ts';
+import { InvalidInputError } from '../lib/cli-errors.ts';
 import * as authLib from '../lib/auth.ts';
 import * as workspacesLib from '../lib/workspaces.ts';
 import { NotFoundError } from '../lib/cli-errors.ts';
@@ -568,5 +570,154 @@ describe('auth login-browser', () => {
       'https://acme.slack.com',
       { workspaceName: 'Acme Ops', profile: 'work', secretBackend: 'file' },
     ]);
+  });
+});
+
+describe('auth export & auth import CLI', () => {
+  let stdout: string;
+  let stderr: string;
+
+  beforeEach(() => {
+    stdout = '';
+    stderr = '';
+    process.exitCode = 0;
+    spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stdout += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8');
+      return true;
+    }) as typeof process.stdout.write);
+    spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stderr += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8');
+      return true;
+    }) as typeof process.stderr.write);
+    spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      stdout += `${args.join(' ')}\n`;
+    });
+    spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      stderr += `${args.join(' ')}\n`;
+    });
+  });
+
+  afterEach(() => {
+    process.exitCode = 0;
+    mock.restore();
+  });
+
+  it('auth export rejects empty --output "" without leaking credentials to stdout', async () => {
+    const expSpy = spyOn(sessionTransfer, 'exportStoredAuth');
+    await createAuthCommand().parseAsync(['export', '--output', '', '--json'], { from: 'user' });
+    expect(expSpy).not.toHaveBeenCalled();
+    expect(stdout).toBe('');
+    expect(process.exitCode).toBe(1);
+    const errObj = JSON.parse(stderr.trim().split('\n').at(-1)!);
+    expect(errObj.error.code).toBe('invalid_input');
+  });
+
+  it('auth export --output --json writes file and emits metadata-only JSON with no tokens', async () => {
+    spyOn(sessionTransfer, 'exportStoredAuth').mockResolvedValue({
+      format: 'slackcli-auth-bundle',
+      version: 1,
+      exported_at: '2026-12-04T12:00:00.000Z',
+      profiles: [
+        {
+          profile: 'acme-bot',
+          config: {
+            workspace_id: 'T0123456789',
+            workspace_name: 'Acme',
+            auth_type: 'standard',
+            token: 'xoxb-NEVER-LEAK-THIS',
+            token_type: 'bot',
+          },
+        },
+      ],
+    });
+    const writeSpy = spyOn(sessionTransfer, 'writeExportFile').mockResolvedValue();
+
+    await createAuthCommand().parseAsync(
+      ['export', '--output', '/tmp/out.json', '--json'],
+      { from: 'user' },
+    );
+
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(process.exitCode).toBe(0);
+    const parsed = JSON.parse(stdout);
+    expect(parsed).toEqual({ output: '/tmp/out.json', count: 1, profiles: ['acme-bot'] });
+    expect(stdout + stderr).not.toContain('xoxb-NEVER-LEAK-THIS');
+    expect(stderr).toContain('live Slack credentials');
+  });
+
+  it('auth export --json reports not_found on stderr when no workspaces exist', async () => {
+    spyOn(sessionTransfer, 'exportStoredAuth').mockRejectedValue(
+      new NotFoundError('No stored workspaces to export.'),
+    );
+    await createAuthCommand().parseAsync(['export', '--json'], { from: 'user' });
+    expect(stdout).toBe('');
+    expect(process.exitCode).toBe(1);
+    const errObj = JSON.parse(stderr.trim().split('\n').at(-1)!);
+    expect(errObj.error.code).toBe('not_found');
+  });
+
+  it('auth import --no-verify --json skips checkIdentity and exits 0 without leaking tokens', async () => {
+    spyOn(sessionTransfer, 'readBundleInput').mockResolvedValue('{"fake":"bundle"}');
+    spyOn(sessionTransfer, 'importStoredAuth').mockResolvedValue([
+      {
+        profile: 'T0123456789',
+        workspace_id: 'T0123456789',
+        workspace_name: 'Acme',
+        auth_type: 'browser',
+      },
+    ]);
+    const checkSpy = spyOn(authLib, 'checkIdentity');
+
+    await createAuthCommand().parseAsync(
+      ['import', '--file', 'bundle.json', '--no-verify', '--json'],
+      { from: 'user' },
+    );
+
+    expect(checkSpy).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(0);
+    const parsed = JSON.parse(stdout);
+    expect(parsed.imported).toBe(1);
+    expect(parsed.profiles[0].verified).toBe(false);
+  });
+
+  it('auth import --json emits full result and sets exitCode=1 when verification fails', async () => {
+    spyOn(sessionTransfer, 'readBundleInput').mockResolvedValue('{"fake":"bundle"}');
+    spyOn(sessionTransfer, 'importStoredAuth').mockResolvedValue([
+      {
+        profile: 'T0123456789',
+        workspace_id: 'T0123456789',
+        workspace_name: 'Acme',
+        auth_type: 'browser',
+      },
+    ]);
+    spyOn(authLib, 'checkIdentity').mockResolvedValue({
+      status: 'auth_failed',
+      profile: 'T0123456789',
+      workspace_id: 'T0123456789',
+      workspace_name: 'Acme',
+      auth_type: 'browser',
+      source: 'flag',
+      error: { code: 'invalid_auth', meaning: 'Session expired', fix: 'Run login-auto' },
+    });
+
+    await createAuthCommand().parseAsync(['import', '--file', '-', '--json'], { from: 'user' });
+
+    expect(process.exitCode).toBe(1);
+    const parsed = JSON.parse(stdout);
+    expect(parsed.imported).toBe(1);
+    expect(parsed.profiles[0].verified).toBe(false);
+    expect(parsed.profiles[0].check.status).toBe('auth_failed');
+  });
+
+  it('auth import --json reports invalid_input on stderr for bad --secret-backend', async () => {
+    expect(() => parseSecretBackend('vault', 'linux')).toThrow(InvalidInputError);
+    await createAuthCommand().parseAsync(
+      ['import', '--file', 'bundle.json', '--secret-backend', 'vault', '--json'],
+      { from: 'user' },
+    );
+    expect(stdout).toBe('');
+    expect(process.exitCode).toBe(1);
+    const errObj = JSON.parse(stderr.trim().split('\n').at(-1)!);
+    expect(errObj.error.code).toBe('invalid_input');
   });
 });

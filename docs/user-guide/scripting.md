@@ -11,7 +11,7 @@ Every read command supports `--json`: `conversations list`, `conversations read`
 `search people`, `saved list`, `canvas list`, `canvas read`, `canvas comments`, `canvas sections`, `team info`,
 `usergroups list`, `usergroups read`, `emoji list`, `emoji get`, `files info`,
 `files read`, `users info`, `users list`, `messages list-drafts`,
-`messages list-scheduled`, `auth whoami`, `auth list`.
+`messages list-scheduled`, `auth whoami`, `auth list`, `auth export`, `auth import`.
 
 The writing commands support it too — `messages send`, `messages edit`, `messages delete`,
 `messages react`, `messages unreact`, `messages draft`, `messages send-draft`, `messages delete-draft`, `messages schedule`,

@@ -194,8 +194,10 @@ export function resolveWorkspace(
   }
 
   // 1. Exact profile key (the map key). Preserves legacy `team_id` selection.
-  const direct = data.workspaces[identifier];
-  if (direct) return { key: identifier, config: direct };
+  if (Object.hasOwn(data.workspaces, identifier)) {
+    const direct = data.workspaces[identifier];
+    if (direct) return { key: identifier, config: direct };
+  }
 
   const entries = Object.entries(data.workspaces);
 
@@ -251,9 +253,9 @@ export function deriveStorageKey(
   profile?: string,
 ): string {
   if (profile) {
-    const existing = data.workspaces[profile];
+    const existing = Object.hasOwn(data.workspaces, profile) ? data.workspaces[profile] : undefined;
     if (existing && existing.workspace_id !== config.workspace_id) {
-      throw new Error(
+      throw new InvalidInputError(
         `Profile "${profile}" already belongs to workspace ${existing.workspace_name} ` +
         `(${existing.workspace_id}). Choose a different --profile name.`
       );
@@ -271,11 +273,11 @@ export function deriveStorageKey(
   }
 
   // First identity for this team keeps the historical team_id key.
-  if (!data.workspaces[config.workspace_id]) return config.workspace_id;
+  if (!Object.hasOwn(data.workspaces, config.workspace_id)) return config.workspace_id;
 
   // A different identity already holds the team_id slot: never overwrite it.
   let n = 2;
-  while (data.workspaces[`${config.workspace_id}-${n}`]) n++;
+  while (Object.hasOwn(data.workspaces, `${config.workspace_id}-${n}`)) n++;
   return `${config.workspace_id}-${n}`;
 }
 
